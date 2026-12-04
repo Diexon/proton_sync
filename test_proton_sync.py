@@ -1,0 +1,171 @@
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from proton_sync import (
+    FolderSynchronizer,
+    ProtonDriveClient,
+    RemoteNode,
+    SyncError,
+    _parse_timestamp,
+    _remote_node,
+)
+
+
+class FakeDrive:
+    def __init__(self, folders=None, infos=None):
+        self.folders = folders or {}
+        self.infos = infos or {}
+        self.created = []
+        self.uploaded = []
+
+    def list_folder(self, path):
+        return self.folders.get(path, [])
+
+    def get_info(self, path, node):
+        return self.infos[path]
+
+    def create_folder(self, parent, name):
+        self.created.append((parent, name))
+        path = f"{parent.rstrip('/')}/{name}"
+        self.folders[path] = []
+
+    def upload_file(self, local_path, remote_parent):
+        self.uploaded.append((local_path.name, remote_parent))
+
+
+class TimestampTests(unittest.TestCase):
+    def test_parses_iso_and_millisecond_timestamps(self):
+        expected = datetime(2025, 1, 2, tzinfo=timezone.utc)
+        self.assertEqual(_parse_timestamp("2025-01-02T00:00:00Z"), expected)
+        self.assertEqual(_parse_timestamp(1735776000000), expected)
+
+    def test_remote_node_reads_nested_modification_time(self):
+        node = _remote_node(
+            {
+                "name": "report.txt",
+                "type": "FILE",
+                "activeRevision": {
+                    "value": {"claimedModificationTime": "2025-01-02T00:00:00Z"}
+                },
+            }
+        )
+        self.assertEqual(node.name, "report.txt")
+        self.assertEqual(node.kind, "file")
+        self.assertEqual(node.modified_at, datetime(2025, 1, 2, tzinfo=timezone.utc))
+
+
+class SynchronizerTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def make_file(self, name, mtime):
+        path = self.root / name
+        path.write_text("backup data", encoding="utf-8")
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def test_uploads_new_files_and_newer_revisions_only(self):
+        self.make_file("new.txt", 1_800_000_000)
+        self.make_file("newer.txt", 1_800_000_000)
+        self.make_file("older.txt", 1_600_000_000)
+        drive = FakeDrive(
+            {
+                "/backup": [
+                    RemoteNode("newer.txt", "file", datetime.fromtimestamp(1_700_000_000, timezone.utc)),
+                    RemoteNode("older.txt", "file", datetime.fromtimestamp(1_700_000_000, timezone.utc)),
+                ]
+            }
+        )
+        messages = []
+        FolderSynchronizer(drive, output=messages.append).sync(self.root, "/backup")
+        self.assertCountEqual(
+            drive.uploaded,
+            [("new.txt", "/backup"), ("newer.txt", "/backup")],
+        )
+        self.assertTrue(any("Up to date" in message for message in messages))
+
+    def test_recursively_creates_missing_folders_and_uploads_contents(self):
+        nested = self.root / "documents"
+        nested.mkdir()
+        (nested / "draft.txt").write_text("draft", encoding="utf-8")
+        drive = FakeDrive({"/backup": []})
+        FolderSynchronizer(drive).sync(self.root, "/backup")
+        self.assertEqual(drive.created, [("/backup", "documents")])
+        self.assertEqual(drive.uploaded, [("draft.txt", "/backup/documents")])
+
+    def test_dry_run_does_not_change_drive(self):
+        self.make_file("new.txt", 1_800_000_000)
+        drive = FakeDrive({"/backup": []})
+        nested = self.root / "documents"
+        nested.mkdir()
+        (nested / "draft.txt").write_text("draft", encoding="utf-8")
+        messages = []
+        log_file = self.root / "dry-run.log"
+        FolderSynchronizer(
+            drive,
+            dry_run=True,
+            output=messages.append,
+            log_file=log_file,
+        ).sync(self.root, "/backup")
+        self.assertEqual(drive.uploaded, [])
+        self.assertEqual(drive.created, [])
+        self.assertTrue(any("draft.txt" in message for message in messages))
+        log = log_file.read_text(encoding="utf-8")
+        self.assertIn("Would create remote folder:", log)
+        self.assertIn("Would upload new file:", log)
+
+    def test_refuses_to_overwrite_when_remote_timestamp_is_unavailable(self):
+        self.make_file("same.txt", 1_800_000_000)
+        drive = FakeDrive(
+            {"/backup": [RemoteNode("same.txt", "file", None)]},
+            {"/backup/same.txt": RemoteNode("same.txt", "file", None)},
+        )
+        with self.assertRaisesRegex(SyncError, "refusing to overwrite"):
+            FolderSynchronizer(drive).sync(self.root, "/backup")
+        self.assertEqual(drive.uploaded, [])
+
+    def test_client_requests_json_and_revision_conflict_strategy(self):
+        client = ProtonDriveClient("proton-drive")
+        listing = json.dumps([{"name": "a.txt", "type": "file"}])
+        with patch("proton_sync.subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stderr = ""
+            run.side_effect = [
+                subprocess.CompletedProcess([], 0, listing, ""),
+                subprocess.CompletedProcess([], 0, "", ""),
+            ]
+            self.assertEqual(client.list_folder("/backup"), [RemoteNode("a.txt", "file", None)])
+            client.upload_file(Path("/tmp/a.txt"), "/backup")
+        calls = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(calls[0], ["proton-drive", "fs", "list", "/backup", "--json"])
+        self.assertIn("create-new-revision", calls[1])
+
+    def test_listing_skips_and_warns_for_remote_entries_without_names(self):
+        client = ProtonDriveClient("proton-drive")
+        listing = json.dumps(
+            [
+                {"name": "readable.txt", "type": "file"},
+                {"type": "file", "uid": "unreadable-name"},
+            ]
+        )
+        messages = []
+        with patch("proton_sync.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, listing, "")
+            client.output = messages.append
+            nodes = client.list_folder("/backup")
+
+        self.assertEqual(nodes, [RemoteNode("readable.txt", "file", None)])
+        self.assertEqual(len(messages), 1)
+        self.assertIn("skipping an unrecognized remote item", messages[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
