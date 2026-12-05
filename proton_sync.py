@@ -28,6 +28,7 @@ class RemoteNode:
     name: str
     kind: str
     modified_at: datetime | None
+    proton_modified_at: datetime | None = None
 
 
 def _find_nodes(payload: Any) -> list[dict[str, Any]]:
@@ -99,6 +100,8 @@ def _remote_node(
     for mapping in mappings:
         for key in ("name", "filename", "displayName"):
             value = mapping.get(key)
+            if isinstance(value, dict) and value.get("ok") is True:
+                value = value.get("value")
             if isinstance(value, str) and value:
                 name = value
                 break
@@ -130,6 +133,13 @@ def _remote_node(
     if kind not in ("file", "folder", "album", "photo"):
         raise SyncError(f"Could not determine the type of remote node {name!r}.")
 
+    proton_modified_at = None
+    for mapping in mappings:
+        if "modificationTime" in mapping:
+            proton_modified_at = _parse_timestamp(mapping["modificationTime"])
+            if proton_modified_at is not None:
+                break
+
     modified_at = None
     for mapping in mappings:
         for key in (
@@ -147,7 +157,7 @@ def _remote_node(
                     break
         if modified_at is not None:
             break
-    return RemoteNode(name, kind, modified_at)
+    return RemoteNode(name, kind, modified_at, proton_modified_at)
 
 
 def _escape_remote_name(name: str) -> str:
@@ -294,13 +304,21 @@ class FolderSynchronizer:
             if not local_path.is_file():
                 self._emit(f"Skipping non-regular file: {local_path}")
                 continue
+            local_modified_at = datetime.fromtimestamp(
+                local_path.stat().st_mtime, tz=timezone.utc
+            )
             if remote_node is not None and remote_node.kind != "file":
                 raise SyncError(
                     f"Cannot sync local file {local_path} because a remote {remote_node.kind} "
                     "has that name."
                 )
             if remote_node is None:
-                self._upload(local_path, remote_folder, "new file")
+                self._upload(
+                    local_path,
+                    remote_folder,
+                    "new file",
+                    local_modified_at=local_modified_at,
+                )
                 continue
 
             if remote_node.modified_at is None:
@@ -310,16 +328,52 @@ class FolderSynchronizer:
                     f"Proton Drive did not provide a modification time for {remote_path!r}; "
                     "refusing to overwrite it without confirming the local file is newer."
                 )
-            local_modified_at = datetime.fromtimestamp(
-                local_path.stat().st_mtime, tz=timezone.utc
-            )
             if local_modified_at > remote_node.modified_at:
-                self._upload(local_path, remote_folder, "newer local file")
+                self._upload(
+                    local_path,
+                    remote_folder,
+                    "newer local file",
+                    local_modified_at=local_modified_at,
+                    claimed_modified_at=remote_node.modified_at,
+                    proton_modified_at=remote_node.proton_modified_at,
+                )
             else:
-                self._emit(f"Up to date; leaving remote file unchanged: {remote_path}")
+                proton_modified = (
+                    remote_node.proton_modified_at.isoformat()
+                    if remote_node.proton_modified_at is not None
+                    else "unavailable"
+                )
+                self._emit(
+                    f"Up to date; leaving remote file unchanged: {remote_path} "
+                    f"(local modified: {local_modified_at.isoformat()}, "
+                    f"Proton Drive modified: {proton_modified}, "
+                    f"claimed modification time: {remote_node.modified_at.isoformat()})"
+                )
 
-    def _upload(self, local_path: Path, remote_folder: str, reason: str) -> None:
-        self._emit(f"{'Would upload' if self.dry_run else 'Uploading'} {reason}: {local_path}")
+    def _upload(
+        self,
+        local_path: Path,
+        remote_folder: str,
+        reason: str,
+        *,
+        local_modified_at: datetime,
+        claimed_modified_at: datetime | None = None,
+        proton_modified_at: datetime | None = None,
+    ) -> None:
+        remote_path = _remote_child_path(remote_folder, local_path.name)
+        details = f"local modified: {local_modified_at.isoformat()}"
+        if proton_modified_at is not None:
+            details += f", Proton Drive modified: {proton_modified_at.isoformat()}"
+        else:
+            details += ", Proton Drive modified: unavailable"
+        if claimed_modified_at is not None:
+            details += f", claimed modification time: {claimed_modified_at.isoformat()}"
+        elif reason == "new file":
+            details += " (no matching remote file)"
+        self._emit(
+            f"{'Would upload' if self.dry_run else 'Uploading'} {reason}: "
+            f"{local_path} -> {remote_path} ({details})"
+        )
         if not self.dry_run:
             self.client.upload_file(local_path, remote_folder)
 

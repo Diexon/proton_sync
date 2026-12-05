@@ -59,6 +59,28 @@ class TimestampTests(unittest.TestCase):
         self.assertEqual(node.kind, "file")
         self.assertEqual(node.modified_at, datetime(2025, 1, 2, tzinfo=timezone.utc))
 
+    def test_remote_node_reads_name_wrapped_in_proton_result(self):
+        node = _remote_node(
+            {
+                "name": {"ok": True, "value": "YIAC0925.JPG"},
+                "type": "file",
+                "modificationTime": "2026-11-20T18:47:59.000Z",
+                "activeRevision": {
+                    "claimedModificationTime": "2014-02-08T20:17:29.010Z"
+                },
+            }
+        )
+        self.assertEqual(node.name, "YIAC0925.JPG")
+        self.assertEqual(node.kind, "file")
+        self.assertEqual(
+            node.modified_at,
+            datetime(2014, 2, 8, 20, 17, 29, 10000, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            node.proton_modified_at,
+            datetime(2026, 11, 20, 18, 47, 59, tzinfo=timezone.utc),
+        )
+
 
 class SynchronizerTests(unittest.TestCase):
     def setUp(self):
@@ -103,7 +125,19 @@ class SynchronizerTests(unittest.TestCase):
 
     def test_dry_run_does_not_change_drive(self):
         self.make_file("new.txt", 1_800_000_000)
-        drive = FakeDrive({"/backup": []})
+        self.make_file("updated.txt", 1_800_000_000)
+        drive = FakeDrive(
+            {
+                "/backup": [
+                    RemoteNode(
+                        "updated.txt",
+                        "file",
+                        datetime.fromtimestamp(1_700_000_000, timezone.utc),
+                        datetime.fromtimestamp(1_710_000_000, timezone.utc),
+                    )
+                ]
+            }
+        )
         nested = self.root / "documents"
         nested.mkdir()
         (nested / "draft.txt").write_text("draft", encoding="utf-8")
@@ -121,6 +155,17 @@ class SynchronizerTests(unittest.TestCase):
         log = log_file.read_text(encoding="utf-8")
         self.assertIn("Would create remote folder:", log)
         self.assertIn("Would upload new file:", log)
+        self.assertIn(
+            "Proton Drive modified: unavailable (no matching remote file)",
+            log,
+        )
+        self.assertIn(
+            f"{self.root / 'updated.txt'} -> /backup/updated.txt "
+            "(local modified: 2027-01-15T08:00:00+00:00, "
+            "Proton Drive modified: 2024-03-09T16:00:00+00:00, "
+            "claimed modification time: 2023-11-14T22:13:20+00:00)",
+            log,
+        )
 
     def test_refuses_to_overwrite_when_remote_timestamp_is_unavailable(self):
         self.make_file("same.txt", 1_800_000_000)
