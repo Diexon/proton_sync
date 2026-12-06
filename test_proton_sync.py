@@ -123,6 +123,31 @@ class SynchronizerTests(unittest.TestCase):
         self.assertEqual(drive.created, [("/backup", "documents")])
         self.assertEqual(drive.uploaded, [("draft.txt", "/backup/documents")])
 
+    def test_submillisecond_local_mtime_is_not_considered_newer(self):
+        local_path = self.make_file("same.stl", 0)
+        local_modified_at = datetime(
+            2026, 2, 17, 9, 57, 39, 581223, tzinfo=timezone.utc
+        )
+        mtime_ns = (
+            int(local_modified_at.replace(microsecond=0).timestamp()) * 1_000_000_000
+            + local_modified_at.microsecond * 1_000
+        )
+        os.utime(local_path, ns=(mtime_ns, mtime_ns))
+        remote_modified_at = datetime(
+            2026, 2, 17, 9, 57, 39, 581000, tzinfo=timezone.utc
+        )
+        drive = FakeDrive(
+            {"/backup": [RemoteNode("same.stl", "file", remote_modified_at)]}
+        )
+        messages = []
+
+        FolderSynchronizer(drive, output=messages.append).sync(
+            self.root, "/backup"
+        )
+
+        self.assertEqual(drive.uploaded, [])
+        self.assertTrue(any("Up to date" in message for message in messages))
+
     def test_dry_run_does_not_change_drive(self):
         self.make_file("new.txt", 1_800_000_000)
         self.make_file("updated.txt", 1_800_000_000)

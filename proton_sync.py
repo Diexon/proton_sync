@@ -89,6 +89,10 @@ def _parse_timestamp(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _truncate_to_milliseconds(value: datetime) -> datetime:
+    return value.replace(microsecond=(value.microsecond // 1000) * 1000)
+
+
 def _remote_node(
     raw: dict[str, Any],
     *,
@@ -328,7 +332,9 @@ class FolderSynchronizer:
                     f"Proton Drive did not provide a modification time for {remote_path!r}; "
                     "refusing to overwrite it without confirming the local file is newer."
                 )
-            if local_modified_at > remote_node.modified_at:
+            local_comparison_at = _truncate_to_milliseconds(local_modified_at)
+            remote_comparison_at = _truncate_to_milliseconds(remote_node.modified_at)
+            if local_comparison_at > remote_comparison_at:
                 self._upload(
                     local_path,
                     remote_folder,
