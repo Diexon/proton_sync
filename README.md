@@ -23,6 +23,13 @@ Log in once with:
 python3 proton_sync.py /path/to/local-folder /my-files/backup
 ```
 
+You can also pass a single file; it is checked and uploaded to the specified
+remote folder using the same name and update rules:
+
+```sh
+python3 proton_sync.py /path/to/local-file /my-files/backup
+```
+
 The remote destination must already exist. Preview actions without changing
 Drive by adding `--dry-run`:
 

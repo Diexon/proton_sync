@@ -123,6 +123,14 @@ class SynchronizerTests(unittest.TestCase):
         self.assertEqual(drive.created, [("/backup", "documents")])
         self.assertEqual(drive.uploaded, [("draft.txt", "/backup/documents")])
 
+    def test_uploads_a_single_file(self):
+        local_file = self.make_file("single.txt", 1_800_000_000)
+        drive = FakeDrive({"/backup": []})
+
+        FolderSynchronizer(drive).sync(local_file, "/backup")
+
+        self.assertEqual(drive.uploaded, [("single.txt", "/backup")])
+
     def test_submillisecond_local_mtime_is_not_considered_newer(self):
         local_path = self.make_file("same.stl", 0)
         local_modified_at = datetime(

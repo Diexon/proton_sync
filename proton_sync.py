@@ -257,16 +257,26 @@ class FolderSynchronizer:
             self._log_handle.write(message + "\n")
 
     def sync(self, local_folder: Path, remote_folder: str) -> None:
-        if not local_folder.is_dir():
-            raise SyncError(f"Local folder does not exist or is not a directory: {local_folder}")
+        if not local_folder.is_dir() and not local_folder.is_file():
+            raise SyncError(
+                f"Local path does not exist or is not a file or directory: {local_folder}"
+            )
         if self.dry_run and self.log_file is not None:
             try:
                 with self.log_file.open("w", encoding="utf-8") as self._log_handle:
-                    self._sync_folder(local_folder, remote_folder)
+                    self._sync_path(local_folder, remote_folder)
             finally:
                 self._log_handle = None
         else:
-            self._sync_folder(local_folder, remote_folder)
+            self._sync_path(local_folder, remote_folder)
+
+    def _sync_path(self, local_path: Path, remote_folder: str) -> None:
+        if local_path.is_dir():
+            self._sync_folder(local_path, remote_folder)
+        elif local_path.is_symlink():
+            self._emit(f"Skipping symbolic link: {local_path}")
+        else:
+            self._sync_file(local_path, remote_folder)
 
     def _sync_folder(
         self,
@@ -280,15 +290,15 @@ class FolderSynchronizer:
             if local_path.is_symlink():
                 self._emit(f"Skipping symbolic link: {local_path}")
                 continue
-            matches = [node for node in remote_nodes if node.name == local_path.name]
-            if len(matches) > 1:
-                raise SyncError(
-                    f"Multiple Proton Drive items are named {local_path.name!r} in {remote_folder!r}."
-                )
-            remote_node = matches[0] if matches else None
-            remote_path = _remote_child_path(remote_folder, local_path.name)
-
             if local_path.is_dir():
+                matches = [node for node in remote_nodes if node.name == local_path.name]
+                if len(matches) > 1:
+                    raise SyncError(
+                        f"Multiple Proton Drive items are named {local_path.name!r} "
+                        f"in {remote_folder!r}."
+                    )
+                remote_node = matches[0] if matches else None
+                remote_path = _remote_child_path(remote_folder, local_path.name)
                 if remote_node is not None and remote_node.kind != "folder":
                     raise SyncError(
                         f"Cannot sync local folder {local_path} because a remote {remote_node.kind} "
@@ -308,53 +318,69 @@ class FolderSynchronizer:
             if not local_path.is_file():
                 self._emit(f"Skipping non-regular file: {local_path}")
                 continue
-            local_modified_at = datetime.fromtimestamp(
-                local_path.stat().st_mtime, tz=timezone.utc
-            )
-            if remote_node is not None and remote_node.kind != "file":
-                raise SyncError(
-                    f"Cannot sync local file {local_path} because a remote {remote_node.kind} "
-                    "has that name."
-                )
-            if remote_node is None:
-                self._upload(
-                    local_path,
-                    remote_folder,
-                    "new file",
-                    local_modified_at=local_modified_at,
-                )
-                continue
+            self._sync_file(local_path, remote_folder, remote_nodes)
 
-            if remote_node.modified_at is None:
-                remote_node = self.client.get_info(remote_path, remote_node)
-            if remote_node.modified_at is None:
-                raise SyncError(
-                    f"Proton Drive did not provide a modification time for {remote_path!r}; "
-                    "refusing to overwrite it without confirming the local file is newer."
-                )
-            local_comparison_at = _truncate_to_milliseconds(local_modified_at)
-            remote_comparison_at = _truncate_to_milliseconds(remote_node.modified_at)
-            if local_comparison_at > remote_comparison_at:
-                self._upload(
-                    local_path,
-                    remote_folder,
-                    "newer local file",
-                    local_modified_at=local_modified_at,
-                    claimed_modified_at=remote_node.modified_at,
-                    proton_modified_at=remote_node.proton_modified_at,
-                )
-            else:
-                proton_modified = (
-                    remote_node.proton_modified_at.isoformat()
-                    if remote_node.proton_modified_at is not None
-                    else "unavailable"
-                )
-                self._emit(
-                    f"Up to date; leaving remote file unchanged: {remote_path} "
-                    f"(local modified: {local_modified_at.isoformat()}, "
-                    f"Proton Drive modified: {proton_modified}, "
-                    f"claimed modification time: {remote_node.modified_at.isoformat()})"
-                )
+    def _sync_file(
+        self,
+        local_path: Path,
+        remote_folder: str,
+        remote_nodes: list[RemoteNode] | None = None,
+    ) -> None:
+        if remote_nodes is None:
+            remote_nodes = self.client.list_folder(remote_folder)
+        matches = [node for node in remote_nodes if node.name == local_path.name]
+        if len(matches) > 1:
+            raise SyncError(
+                f"Multiple Proton Drive items are named {local_path.name!r} in {remote_folder!r}."
+            )
+        remote_node = matches[0] if matches else None
+        remote_path = _remote_child_path(remote_folder, local_path.name)
+        local_modified_at = datetime.fromtimestamp(local_path.stat().st_mtime, tz=timezone.utc)
+
+        if remote_node is not None and remote_node.kind != "file":
+            raise SyncError(
+                f"Cannot sync local file {local_path} because a remote {remote_node.kind} "
+                "has that name."
+            )
+        if remote_node is None:
+            self._upload(
+                local_path,
+                remote_folder,
+                "new file",
+                local_modified_at=local_modified_at,
+            )
+            return
+
+        if remote_node.modified_at is None:
+            remote_node = self.client.get_info(remote_path, remote_node)
+        if remote_node.modified_at is None:
+            raise SyncError(
+                f"Proton Drive did not provide a modification time for {remote_path!r}; "
+                "refusing to overwrite it without confirming the local file is newer."
+            )
+        local_comparison_at = _truncate_to_milliseconds(local_modified_at)
+        remote_comparison_at = _truncate_to_milliseconds(remote_node.modified_at)
+        if local_comparison_at > remote_comparison_at:
+            self._upload(
+                local_path,
+                remote_folder,
+                "newer local file",
+                local_modified_at=local_modified_at,
+                claimed_modified_at=remote_node.modified_at,
+                proton_modified_at=remote_node.proton_modified_at,
+            )
+        else:
+            proton_modified = (
+                remote_node.proton_modified_at.isoformat()
+                if remote_node.proton_modified_at is not None
+                else "unavailable"
+            )
+            self._emit(
+                f"Up to date; leaving remote file unchanged: {remote_path} "
+                f"(local modified: {local_modified_at.isoformat()}, "
+                f"Proton Drive modified: {proton_modified}, "
+                f"claimed modification time: {remote_node.modified_at.isoformat()})"
+            )
 
     def _upload(
         self,
@@ -399,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Back up new and newer local files to Proton Drive without deleting remote files."
     )
-    parser.add_argument("local_folder", type=Path, help="Local folder to back up")
+    parser.add_argument("local_folder", type=Path, help="Local folder or file to back up")
     parser.add_argument("remote_folder", help="Existing Proton Drive folder, for example /my-files/backup")
     parser.add_argument(
         "--cli",
