@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,7 +53,7 @@ def _find_nodes(payload: Any) -> list[dict[str, Any]]:
     raise SyncError("Could not recognize the JSON format returned by Proton Drive.")
 
 
-def _walk_mappings(value: Any):
+def _walk_mappings(value: Any) -> Iterator[dict[str, Any]]:
     if isinstance(value, dict):
         yield value
         for child in value.values():
@@ -91,6 +92,29 @@ def _parse_timestamp(value: Any) -> datetime | None:
 
 def _truncate_to_milliseconds(value: datetime) -> datetime:
     return value.replace(microsecond=(value.microsecond // 1000) * 1000)
+
+
+def _timestamp_from_mappings(
+    mappings: list[dict[str, Any]], keys: tuple[str, ...]
+) -> datetime | None:
+    for mapping in mappings:
+        for key in keys:
+            if key in mapping:
+                timestamp = _parse_timestamp(mapping[key])
+                if timestamp is not None:
+                    return timestamp
+    return None
+
+
+def _matching_remote_node(
+    remote_nodes: list[RemoteNode], local_name: str, remote_folder: str
+) -> RemoteNode | None:
+    matches = [node for node in remote_nodes if node.name == local_name]
+    if len(matches) > 1:
+        raise SyncError(
+            f"Multiple Proton Drive items are named {local_name!r} in {remote_folder!r}."
+        )
+    return matches[0] if matches else None
 
 
 def _remote_node(
@@ -137,16 +161,10 @@ def _remote_node(
     if kind not in ("file", "folder", "album", "photo"):
         raise SyncError(f"Could not determine the type of remote node {name!r}.")
 
-    proton_modified_at = None
-    for mapping in mappings:
-        if "modificationTime" in mapping:
-            proton_modified_at = _parse_timestamp(mapping["modificationTime"])
-            if proton_modified_at is not None:
-                break
-
-    modified_at = None
-    for mapping in mappings:
-        for key in (
+    proton_modified_at = _timestamp_from_mappings(mappings, ("modificationTime",))
+    modified_at = _timestamp_from_mappings(
+        mappings,
+        (
             "claimedModificationTime",
             "lastModifiedTime",
             "lastModified",
@@ -154,13 +172,8 @@ def _remote_node(
             "modifiedTime",
             "updatedAt",
             "mtime",
-        ):
-            if key in mapping:
-                modified_at = _parse_timestamp(mapping[key])
-                if modified_at is not None:
-                    break
-        if modified_at is not None:
-            break
+        ),
+    )
     return RemoteNode(name, kind, modified_at, proton_modified_at)
 
 
@@ -291,13 +304,9 @@ class FolderSynchronizer:
                 self._emit(f"Skipping symbolic link: {local_path}")
                 continue
             if local_path.is_dir():
-                matches = [node for node in remote_nodes if node.name == local_path.name]
-                if len(matches) > 1:
-                    raise SyncError(
-                        f"Multiple Proton Drive items are named {local_path.name!r} "
-                        f"in {remote_folder!r}."
-                    )
-                remote_node = matches[0] if matches else None
+                remote_node = _matching_remote_node(
+                    remote_nodes, local_path.name, remote_folder
+                )
                 remote_path = _remote_child_path(remote_folder, local_path.name)
                 if remote_node is not None and remote_node.kind != "folder":
                     raise SyncError(
@@ -328,12 +337,9 @@ class FolderSynchronizer:
     ) -> None:
         if remote_nodes is None:
             remote_nodes = self.client.list_folder(remote_folder)
-        matches = [node for node in remote_nodes if node.name == local_path.name]
-        if len(matches) > 1:
-            raise SyncError(
-                f"Multiple Proton Drive items are named {local_path.name!r} in {remote_folder!r}."
-            )
-        remote_node = matches[0] if matches else None
+        remote_node = _matching_remote_node(
+            remote_nodes, local_path.name, remote_folder
+        )
         remote_path = _remote_child_path(remote_folder, local_path.name)
         local_modified_at = datetime.fromtimestamp(local_path.stat().st_mtime, tz=timezone.utc)
 
@@ -440,12 +446,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Write dry-run messages to this file (default: dry-run.log)",
     )
     arguments = parser.parse_args(argv)
+    log_file = arguments.log_file
+    if log_file is None and arguments.dry_run:
+        log_file = Path("dry-run.log")
     try:
         FolderSynchronizer(
             ProtonDriveClient(arguments.cli),
             dry_run=arguments.dry_run,
-            log_file=arguments.log_file if arguments.log_file is not None
-            else (Path("dry-run.log") if arguments.dry_run else None),
+            log_file=log_file,
         ).sync(arguments.local_folder, arguments.remote_folder)
     except SyncError as error:
         print(f"Error: {error}", file=sys.stderr)
