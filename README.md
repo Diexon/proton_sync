@@ -44,6 +44,9 @@ to choose another path:
 python3 proton_sync.py --dry-run --log-file /tmp/proton-sync.log /path/to/local-folder /my-files/backup
 ```
 
+Sync status lines are color-coded in terminal output: up-to-date files are
+green, new files are blue, and newer local files to update are yellow.
+
 The CLI executable is selected from `PROTON_DRIVE_CLI`, then `PATH`, then the
 `proton-drive` binary beside the script. Override it with `--cli` if needed.
 

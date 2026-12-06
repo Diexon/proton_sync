@@ -155,6 +155,10 @@ class SynchronizerTests(unittest.TestCase):
 
         self.assertEqual(drive.uploaded, [])
         self.assertTrue(any("Up to date" in message for message in messages))
+        up_to_date = next(
+            message for message in messages if "Up to date" in message
+        )
+        self.assertTrue(up_to_date.startswith("\033[32m"))
 
     def test_dry_run_does_not_change_drive(self):
         self.make_file("new.txt", 1_800_000_000)
@@ -199,6 +203,34 @@ class SynchronizerTests(unittest.TestCase):
             "claimed modification time: 2023-11-14T22:13:20+00:00)",
             log,
         )
+
+    def test_dry_run_output_color_codes_statuses(self):
+        self.make_file("new.txt", 1_800_000_000)
+        self.make_file("updated.txt", 1_800_000_000)
+        drive = FakeDrive(
+            {
+                "/backup": [
+                    RemoteNode(
+                        "updated.txt",
+                        "file",
+                        datetime.fromtimestamp(1_700_000_000, timezone.utc),
+                    )
+                ]
+            }
+        )
+        messages = []
+
+        FolderSynchronizer(drive, dry_run=True, output=messages.append).sync(
+            self.root, "/backup"
+        )
+
+        new_message = next(message for message in messages if "new file" in message)
+        updated_message = next(
+            message for message in messages if "newer local file" in message
+        )
+        self.assertTrue(new_message.startswith("\033[34m"))
+        self.assertTrue(updated_message.startswith("\033[33m"))
+        self.assertTrue(all(message.endswith("\033[0m") for message in messages if "\033[" in message))
 
     def test_refuses_to_overwrite_when_remote_timestamp_is_unavailable(self):
         self.make_file("same.txt", 1_800_000_000)

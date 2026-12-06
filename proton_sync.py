@@ -24,6 +24,24 @@ class _MissingRemoteNameError(SyncError):
     """Raised when a listed remote node has no usable name."""
 
 
+ANSI_GREEN = "\033[32m"
+ANSI_BLUE = "\033[34m"
+ANSI_YELLOW = "\033[33m"
+ANSI_RESET = "\033[0m"
+
+
+def _colorize_log_message(message: str) -> str:
+    if "Up to date" in message:
+        color = ANSI_GREEN
+    elif "new file" in message:
+        color = ANSI_BLUE
+    elif "newer local file" in message:
+        color = ANSI_YELLOW
+    else:
+        return message
+    return f"{color}{message}{ANSI_RESET}"
+
+
 @dataclass(frozen=True)
 class RemoteNode:
     name: str
@@ -265,7 +283,7 @@ class FolderSynchronizer:
         self._log_handle = None
 
     def _emit(self, message: str) -> None:
-        self.output(message)
+        self.output(_colorize_log_message(message))
         if self.dry_run and message.startswith("Would ") and self._log_handle is not None:
             self._log_handle.write(message + "\n")
 
